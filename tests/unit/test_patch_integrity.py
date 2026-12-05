@@ -235,3 +235,140 @@ def test_integrity_detects_git_mode_change(tmp_path: Path):
             dry_run=True,
         )
     assert "Working tree integrity violation" in str(exc.value)
+
+
+def test_integrity_allows_clean_index_with_unstaged_matching_changes(tmp_path: Path):
+    """When the index is clean (e.g. git apply in deliver), unstaged matching changes pass."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    _setup_git_repo(repo_dir)
+
+    (repo_dir / "README.md").write_text("# Project\nLine 1\nLine 2\n", encoding="utf-8")
+    repo_cfg = RepoConfig(name="org/repo", allowed_paths=["README.md"])
+    policy = SecurityPolicyConfig()
+
+    task = Task(
+        id="task-clean-idx",
+        repo="org/repo",
+        title="T",
+        description="D",
+        rationale="R",
+        validation_strategy="V",
+        source=TaskSource.DETERMINISTIC,
+        target_files=["README.md"],
+    )
+
+    qg = evaluate_quality_gate(repo_dir, task, "", repo_cfg, policy)
+    assert qg.passed is True
+
+    # Reset index to HEAD while keeping working-tree changes unstaged (clean index, return code 0)
+    subprocess.run(
+        safe_git_command(["git", "reset", "HEAD"]),
+        cwd=str(repo_dir),
+        capture_output=True,
+        check=True,
+    )
+
+    res = deliver_pull_request(
+        workspace_dir=repo_dir,
+        task=task,
+        quality_gate=qg,
+        diff_text=qg.verified_diff or "",
+        repo_config=repo_cfg,
+        policy=policy,
+        github_client=MockGitHubClient(),
+        dry_run=True,
+    )
+    assert res.success is True
+
+
+def test_integrity_allows_matching_staged_changes(tmp_path: Path):
+    """When staged changes match the sealed tree SHA, pre-add and post-add checks both pass."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    _setup_git_repo(repo_dir)
+
+    (repo_dir / "README.md").write_text("# Project\nLine 1\nLine 2\n", encoding="utf-8")
+    repo_cfg = RepoConfig(name="org/repo", allowed_paths=["README.md"])
+    policy = SecurityPolicyConfig()
+
+    task = Task(
+        id="task-staged-ok",
+        repo="org/repo",
+        title="T",
+        description="D",
+        rationale="R",
+        validation_strategy="V",
+        source=TaskSource.DETERMINISTIC,
+        target_files=["README.md"],
+    )
+
+    qg = evaluate_quality_gate(repo_dir, task, "", repo_cfg, policy)
+    assert qg.passed is True
+
+    res = deliver_pull_request(
+        workspace_dir=repo_dir,
+        task=task,
+        quality_gate=qg,
+        diff_text=qg.verified_diff or "",
+        repo_config=repo_cfg,
+        policy=policy,
+        github_client=MockGitHubClient(),
+        dry_run=True,
+    )
+    assert res.success is True
+
+
+def test_integrity_fails_closed_on_git_diff_cached_error(tmp_path: Path, monkeypatch):
+    """If git diff --cached --quiet returns an error code (e.g. 128), fail closed with DeliveryError and redact secrets."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    _setup_git_repo(repo_dir)
+
+    (repo_dir / "README.md").write_text("# Project\nLine 1\nLine 2\n", encoding="utf-8")
+    repo_cfg = RepoConfig(name="org/repo", allowed_paths=["README.md"])
+    policy = SecurityPolicyConfig()
+
+    task = Task(
+        id="task-git-err",
+        repo="org/repo",
+        title="T",
+        description="D",
+        rationale="R",
+        validation_strategy="V",
+        source=TaskSource.DETERMINISTIC,
+        target_files=["README.md"],
+    )
+
+    qg = evaluate_quality_gate(repo_dir, task, "", repo_cfg, policy)
+    assert qg.passed is True
+
+    real_run = subprocess.run
+
+    def fake_run(cmd, *args, **kwargs):
+        if "diff" in cmd and "--cached" in cmd and "--quiet" in cmd:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=128,
+                stdout="",
+                stderr="fatal: bad index using ghp_1234567890abcdef1234567890abcdef1234",
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr("dailygreen.delivery.subprocess.run", fake_run)
+
+    with pytest.raises(DeliveryError) as exc:
+        deliver_pull_request(
+            workspace_dir=repo_dir,
+            task=task,
+            quality_gate=qg,
+            diff_text=qg.verified_diff or "",
+            repo_config=repo_cfg,
+            policy=policy,
+            github_client=MockGitHubClient(),
+            dry_run=True,
+        )
+    msg = str(exc.value)
+    assert "128" in msg
+    assert "fatal: bad index" in msg
+    assert "ghp_1234567890abcdef1234567890abcdef1234" not in msg

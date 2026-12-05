@@ -9,7 +9,7 @@ from dailygreen.config import RepoConfig, SecurityPolicyConfig
 from dailygreen.github_client import GitHubClient
 from dailygreen.models import DeliveryResult, QualityGateResult, Task
 from dailygreen.quality_gate import compute_patch_hash
-from dailygreen.security import safe_git_command
+from dailygreen.security import redact_secrets, safe_git_command
 
 
 class DeliveryError(Exception):
@@ -137,6 +137,42 @@ def verify_patch_and_tree_integrity(workspace_dir: Path, quality_gate: QualityGa
                     f"Base commit mismatch: expected {quality_gate.base_commit_sha}, but HEAD is {current_base}"
                 )
 
+        # If the index already has staged changes (e.g. from evaluate_quality_gate),
+        # verify its tree SHA BEFORE git add -A so index-only tampering
+        # (such as git update-index --chmod=+x) is not overwritten by core.filemode=true on Linux.
+        if quality_gate.tree_sha:
+            res_cached = subprocess.run(
+                safe_git_command(["git", "diff", "--cached", "--quiet"]),
+                cwd=str(workspace_dir),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if res_cached.returncode == 0:
+                # Index is clean (e.g. patch applied unstaged); continue to git add -A
+                pass
+            elif res_cached.returncode == 1:
+                res_pre_tree = subprocess.run(
+                    safe_git_command(["git", "write-tree"]),
+                    cwd=str(workspace_dir),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                    timeout=30,
+                )
+                pre_tree = res_pre_tree.stdout.strip()
+                if pre_tree != quality_gate.tree_sha:
+                    raise DeliveryError(
+                        f"Working tree integrity violation: index tree {pre_tree} does not match sealed tree {quality_gate.tree_sha}. "
+                        "Git index was altered after quality gate evaluation."
+                    )
+            else:
+                stderr_safe = redact_secrets((res_cached.stderr or "").strip())
+                detail = f": {stderr_safe}" if stderr_safe else ""
+                raise DeliveryError(
+                    f"Git index inspection failed with exit code {res_cached.returncode}{detail}"
+                )
+
         # Stage all changes (including any unauthorized additions/deletions/mode changes)
         subprocess.run(
             safe_git_command(["git", "add", "-A"]),
@@ -147,7 +183,7 @@ def verify_patch_and_tree_integrity(workspace_dir: Path, quality_gate: QualityGa
             timeout=30,
         )
 
-        # Verify exact tree SHA
+        # Verify exact tree SHA AFTER git add -A
         if quality_gate.tree_sha:
             res_tree = subprocess.run(
                 safe_git_command(["git", "write-tree"]),

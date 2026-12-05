@@ -40,6 +40,7 @@ def test_true_crash_recovery_via_process_termination(tmp_path: Path):
     _create_test_repository(repo_dir)
 
     repos_config_path = tmp_path / "repos.yml"
+    py_exe_yaml = json.dumps(sys.executable)
     repos_config_path.write_text(f"""
 repositories:
   - name: "test-org/crash-repo"
@@ -50,6 +51,8 @@ repositories:
       - "docs/**"
     supported_task_types:
       - "curated_backlog"
+    test_commands:
+      - [{py_exe_yaml}, "-c", "import time; time.sleep(1.5)"]
     curated_tasks:
       - id: "task-crash-recovery-1"
         title: "Update documentation links"
@@ -102,24 +105,25 @@ repositories:
             try:
                 data = json.loads(queue_file.read_text(encoding="utf-8"))
                 for t in data.get("tasks", []):
-                    if t.get("status") in ("running", "completed"):
+                    if t.get("status") == "running":
                         task_running = True
                         break
             except Exception:
                 pass
         if task_running:
             break
-        time.sleep(0.1)
+        time.sleep(0.05)
 
     # 2. Forcefully terminate Process 1 (simulating unhandled kernel SIGKILL / power loss)
     p1.kill()
     out1, err1 = p1.communicate()
 
-    # Verify task was recorded in queue by Process 1
+    # Verify task was recorded in RUNNING state by Process 1 before kill
     assert queue_file.exists(), f"Queue file was not created by Process 1. stdout: {out1}, stderr: {err1}"
     q_data_p1 = json.loads(queue_file.read_text(encoding="utf-8"))
     assert len(q_data_p1.get("tasks", [])) > 0
     t1 = q_data_p1["tasks"][0]
+    assert t1.get("status") == "running", f"Expected Process 1 to be killed in 'running' state, got {t1.get('status')}"
     initial_attempts = t1.get("attempt_count", 1)
 
     # 3. Launch Process 2 on the SAME state directory
